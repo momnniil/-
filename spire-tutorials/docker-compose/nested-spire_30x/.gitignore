@@ -9,6 +9,8 @@ sharedRootSocket/
 sockets/
 smt/
 smt-state/
+ground/
+ground-state/
 .env.lock
 telemetry/
 nestedA/server-api/

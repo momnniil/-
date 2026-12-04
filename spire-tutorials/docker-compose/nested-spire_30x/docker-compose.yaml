@@ -52,6 +52,27 @@ services:
     volumes:
       - ../../../sat-revocation/bin/root-ca-keeper:/opt/sat/bin/root-ca-keeper:ro
       - ./root/server-api:/spire/api
+  # Ground station: revocations ordered on the ground (sat-revocation/cmd/ground-ctl).
+  # Commands are queued and signed here; smt-manager on the Leader pulls them
+  # over the ground link whenever it is up (a pass) and sends signed receipts.
+  # On the ground link like root-server, so the link simulation (tc netem on
+  # the bridge) applies to it too. Queue a command:
+  #   docker compose exec ground-ctl /opt/sat/bin/ground-ctl revoke -spiffe-id <id>
+  ground-ctl:
+    image: ghcr.io/spiffe/spire-server:1.11.2
+    hostname: ground-ctl
+    entrypoint: ["/opt/sat/bin/ground-ctl"]
+    command: ["serve", "-listen", ":9191", "-key", "/opt/sat/conf/ground.key",
+              "-leader-pub", "/opt/sat/conf/leader.pub", "-queue", "/state/queue.json"]
+    user: "0"
+    restart: unless-stopped
+    networks: [ground_link]
+    volumes:
+      - ../../../sat-revocation/bin/ground-ctl:/opt/sat/bin/ground-ctl:ro
+      # ground.key (signing key) + leader.pub: ground station only
+      - ./ground:/opt/sat/conf:ro
+      # command queue and receipts
+      - ./ground-state:/state
   # Leader satellite: root-agent owns the network namespace, nestedA-server joins it
   root-agent:
     # Share the host pid namespace so this agent can attest the nested servers
@@ -192,13 +213,14 @@ services:
     command: ["-listen", ":9090", "-bundle", "/opt/sat/conf/bundle.pem",
               "-key", "/opt/sat/conf/leader.key", "-telemetry", "/telemetry",
               "-spire-socket", "/spire/api/api.sock", "-spire-log", "/spire/log/server.log",
-              "-state", "/state/smt-state.json"]
+              "-state", "/state/smt-state.json",
+              "-ground-url", "http://ground-ctl:9191", "-ground-pub", "/opt/sat/conf/ground.pub"]
     user: "0"
     network_mode: "service:root-agent"
     depends_on: ["nestedA-server"]
     volumes:
       - ../../../sat-revocation/bin/smt-manager:/opt/sat/bin/smt-manager:ro
-      # leader.key (signing key) + bundle: Leader only
+      # leader.key (signing key) + bundle + ground.pub (verifies ground commands): Leader only
       - ./smt:/opt/sat/conf:ro
       # tree + revocation state, kept across smt-manager restarts: Leader only
       - ./smt-state:/state

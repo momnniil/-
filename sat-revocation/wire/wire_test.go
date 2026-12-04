@@ -41,3 +41,41 @@ func TestRegisterDigestBindsLeafAndTime(t *testing.T) {
 		t.Fatal("digest must change with leaf and timestamp")
 	}
 }
+
+func TestGroundCommandAndReceiptTamper(t *testing.T) {
+	gpub, gpriv, _ := ed25519.GenerateKey(rand.Reader)
+	lpub, lpriv, _ := ed25519.GenerateKey(rand.Reader)
+	c := GroundCommand{Seq: 3, Action: GroundRevoke, SpiffeID: "spiffe://example.org/nestedA/agent1/workload", Issued: 1, Expires: 2}
+	c.Sign(gpriv)
+	if !c.Verify(gpub) || c.Verify(lpub) {
+		t.Fatal("ground command signature: valid one rejected or wrong key accepted")
+	}
+	for name, mod := range map[string]func(*GroundCommand){
+		"seq":     func(x *GroundCommand) { x.Seq = 4 },
+		"action":  func(x *GroundCommand) { x.Action = GroundUnrevoke },
+		"id":      func(x *GroundCommand) { x.SpiffeID = "spiffe://example.org/nestedA/agent2/workload" },
+		"leaf":    func(x *GroundCommand) { x.Leaf = "00" },
+		"expires": func(x *GroundCommand) { x.Expires = 0 },
+		"note":    func(x *GroundCommand) { x.Note = "x" },
+	} {
+		x := c
+		mod(&x)
+		if x.Verify(gpub) {
+			t.Errorf("tampered command (%s) accepted", name)
+		}
+	}
+	r := GroundReceipt{Seq: 3, Result: ReceiptApplied, RootSeq: 9, Time: 5}
+	r.Sign(lpriv)
+	if !r.Verify(lpub) || r.Verify(gpub) {
+		t.Fatal("receipt signature: valid one rejected or wrong key accepted")
+	}
+	x := r
+	x.Result = ReceiptRejected
+	if x.Verify(lpub) {
+		t.Error("tampered receipt accepted")
+	}
+	// a command signature is not a receipt signature (domain separation)
+	if (GroundReceipt{Seq: 3, Sig: c.Sig}).Verify(gpub) {
+		t.Error("command signature accepted as a receipt")
+	}
+}

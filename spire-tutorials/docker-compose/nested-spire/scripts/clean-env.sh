@@ -26,6 +26,8 @@ PROFILE_NAME=""
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml down -v
 # the Leader's saved tree belongs to this deployment's key and CA
 rm -f "${PARENT_DIR}"/smt-state/*
+# so does the ground-ctl queue (commands signed for, receipts from, that Leader)
+rm -f "${PARENT_DIR}"/ground-state/*
 
 # keep the record of what was deployed (.env.last), so the next set-env.sh
 # starts clean and the previous profile can still be looked up

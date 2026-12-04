@@ -11,6 +11,8 @@ package main
 //     (revokedIDs) stay in force
 //   - SPIRE entries removed by an identity revocation can still be recreated
 //     on unrevoke (spire_removed)
+//   - ground commands already handled are not applied again, and receipts the
+//     ground has not confirmed are still sent (ground_seq, ground_unacked)
 //
 // A state file written with another Leader key (set-env.sh generates a new
 // key and CA each run) is ignored. If the rebuilt tree does not reproduce the
@@ -48,6 +50,9 @@ type persisted struct {
 	RevokedLeaves []*wire.LeafInfo         `json:"revoked_leaves"`
 	Registered    map[string]time.Time     `json:"registered"`
 	SpireRemoved  map[string][]*spireEntry `json:"spire_removed,omitempty"`
+	// ground-ctl uplink (ground.go): last command handled, receipts not yet confirmed
+	GroundSeq     uint64               `json:"ground_seq,omitempty"`
+	GroundUnacked []wire.GroundReceipt `json:"ground_unacked,omitempty"`
 }
 
 func (m *manager) pubHex() string {
@@ -77,6 +82,9 @@ func (m *manager) saveStateLocked() {
 			}
 		}
 		m.spire.mu.Unlock()
+	}
+	if m.ground != nil {
+		p.GroundSeq, p.GroundUnacked = m.ground.seq, m.ground.unacked
 	}
 	b, err := json.Marshal(p)
 	if err == nil {
@@ -126,6 +134,11 @@ func (m *manager) loadState(path string) (string, error) {
 	}
 	for s, t := range p.Registered {
 		m.registered[s] = t
+	}
+	if m.ground != nil {
+		// a ground command is applied at most once, even if the tree is not restored
+		m.ground.seq = p.GroundSeq
+		m.ground.unacked = append([]wire.GroundReceipt(nil), p.GroundUnacked...)
 	}
 	if m.spire != nil && len(p.SpireRemoved) > 0 {
 		m.spire.mu.Lock()
