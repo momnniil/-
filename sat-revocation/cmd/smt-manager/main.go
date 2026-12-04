@@ -87,6 +87,7 @@ type manager struct {
 	spire         *spireSync           // nil: SPIRE sync disabled
 	statePath     string               // "" = state kept in memory only (see persist.go)
 	stateErr      string               // last error writing the state file
+	ground        *groundLink          // nil: no ground-ctl uplink (see ground.go)
 
 	// trust bundle used to verify registrations; refreshed from nestedA-server
 	// (refreshBundle) so a rotated root CA is accepted
@@ -125,6 +126,9 @@ func main() {
 	tlsCert := flag.String("tls-cert", "", "PEM certificate chain for the member API instead of minting one (with -tls-key)")
 	tlsKey := flag.String("tls-key", "", "PEM private key for -tls-cert")
 	plainHTTP := flag.Bool("plain-http", false, "serve the member API as plain HTTP (no encryption or authentication; testing only)")
+	groundURL := flag.String("ground-url", "", "ground station ground-ctl uplink, e.g. http://ground-ctl:9191 (enables ground-issued revocation)")
+	groundPub := flag.String("ground-pub", "ground.pub", "ground station public key, verifies ground commands (with -ground-url)")
+	groundPoll := flag.Duration("ground-poll", 2*time.Second, "ground uplink poll interval (fetches fail while the Leader is out of view)")
 	flag.Parse()
 
 	key, err := wire.LoadPrivateKey(*keyPath)
@@ -141,6 +145,13 @@ func main() {
 	m.telemetry = *telemetry
 	if *spireSocket != "" {
 		m.spire = newSpireSync(m, execCLI(*spireCLI, *spireSocket), *spireLog, *spireLogMax)
+	}
+	if *groundURL != "" {
+		pub, err := wire.LoadPublicKey(*groundPub)
+		if err != nil {
+			log.Fatalf("ground key: %v", err)
+		}
+		m.ground = newGroundLink(*groundURL, pub, 5*time.Second)
 	}
 	if *statePath != "" {
 		what, err := m.loadState(*statePath)
@@ -163,6 +174,10 @@ func main() {
 		log.Printf("SPIRE sync: socket %s, log %s, resync every %s", *spireSocket, *spireLog, *spireResync)
 	}
 	go m.sweepExpired()
+	if m.ground != nil {
+		go m.groundLoop(*groundPoll)
+		log.Printf("ground uplink: %s every %s", m.ground.url, *groundPoll)
+	}
 
 	cert := &leaderCert{}
 	switch {
@@ -481,29 +496,45 @@ func (m *manager) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST a RevokeRequest", http.StatusBadRequest)
 		return
 	}
+	root, why, spireErr := m.revoke(req, "at the Leader")
+	if why != "" {
+		http.Error(w, why, http.StatusNotFound)
+		return
+	}
+	if spireErr != nil {
+		w.Header().Set("X-Spire-Error", spireErr.Error())
+	}
+	writeJSON(w, http.StatusOK, root)
+}
+
+// revoke revokes one certificate (req.Leaf) or an identity (req.SpiffeID).
+// by says who ordered it ("at the Leader", "by ground command #3") and goes
+// into the revoked leaves' reason. A certificate that is not in the tree is
+// not an error of the caller: notFound says why nothing changed. spireErr is
+// set when the identity was revoked in the tree but SPIRE failed.
+func (m *manager) revoke(req wire.RevokeRequest, by string) (root wire.SignedRoot, notFound string, spireErr error) {
 	// the tree is changed first (members stop accepting at once); SPIRE follows
 	m.mu.Lock()
 	id := req.SpiffeID
 	if id == "" {
-		if !m.revokeLeafLocked(req.Leaf, "certificate revoked at the Leader") {
+		if !m.revokeLeafLocked(req.Leaf, "certificate revoked "+by) {
 			why := "leaf not in the tree (rotated out, expired or never registered): members already reject it"
 			if info, ok := m.revokedLeaves[req.Leaf]; ok {
 				why = "certificate already revoked (" + info.RevokedWhy + ")"
 			}
 			m.mu.Unlock()
-			http.Error(w, why, http.StatusNotFound)
-			return
+			return wire.SignedRoot{}, why, nil
 		}
 	} else {
 		m.revokedIDs[id] = time.Now().UTC()
-		log.Printf("identity revoked: %s", id)
-		m.revokeWhereLocked(func(i *wire.LeafInfo) bool { return i.SpiffeID == id }, "identity revoked at the Leader")
+		log.Printf("identity revoked %s: %s", by, id)
+		m.revokeWhereLocked(func(i *wire.LeafInfo) bool { return i.SpiffeID == id }, "identity revoked "+by)
 		if strings.HasPrefix(id, m.agentPrefix) {
 			// a revoked (banned) agent no longer vouches for the workloads it fetched SVIDs for
-			m.revokeWhereLocked(func(i *wire.LeafInfo) bool { return i.AgentID == id }, "issuing agent revoked at the Leader")
+			m.revokeWhereLocked(func(i *wire.LeafInfo) bool { return i.AgentID == id }, "issuing agent revoked "+by)
 		}
 	}
-	root := m.root
+	root = m.root
 	m.saveStateLocked()
 	m.writeTelemetryLocked()
 	m.mu.Unlock()
@@ -518,10 +549,10 @@ func (m *manager) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("SPIRE: revoking %s: %v", id, err)
 			m.spire.setError(fmt.Sprintf("revoke %s in SPIRE: %v", id, err))
-			w.Header().Set("X-Spire-Error", err.Error())
+			spireErr = err
 		}
 	}
-	writeJSON(w, http.StatusOK, root)
+	return root, "", spireErr
 }
 
 func (m *manager) handleUnrevoke(w http.ResponseWriter, r *http.Request) {
@@ -530,26 +561,35 @@ func (m *manager) handleUnrevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST {\"spiffe_id\": ...}", http.StatusBadRequest)
 		return
 	}
+	if err := m.unrevoke(req.SpiffeID, "at the Leader"); err != nil {
+		http.Error(w, "unrevoked in the tree, SPIRE failed: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// unrevoke lifts an identity revocation; the error is SPIRE's (the tree side
+// cannot fail).
+func (m *manager) unrevoke(id, by string) error {
 	m.mu.Lock()
-	delete(m.revokedIDs, req.SpiffeID)
+	delete(m.revokedIDs, id)
 	m.saveStateLocked()
 	m.writeTelemetryLocked()
 	m.mu.Unlock()
-	log.Printf("identity unrevoked: %s (registers again with its next SVID)", req.SpiffeID)
+	log.Printf("identity unrevoked %s: %s (registers again with its next SVID)", by, id)
 	if m.spire != nil {
-		err := m.spire.unrevokeIdentity(req.SpiffeID)
+		err := m.spire.unrevokeIdentity(id)
 		m.mu.Lock()
 		m.saveStateLocked() // recreated entries are no longer kept
 		m.writeTelemetryLocked()
 		m.mu.Unlock()
 		if err != nil {
-			log.Printf("SPIRE: unrevoking %s: %v", req.SpiffeID, err)
-			m.spire.setError(fmt.Sprintf("unrevoke %s in SPIRE: %v", req.SpiffeID, err))
-			http.Error(w, "unrevoked in the tree, SPIRE failed: "+err.Error(), http.StatusBadGateway)
-			return
+			log.Printf("SPIRE: unrevoking %s: %v", id, err)
+			m.spire.setError(fmt.Sprintf("unrevoke %s in SPIRE: %v", id, err))
+			return err
 		}
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return nil
 }
 
 // sweepExpired removes leaves whose certificate has expired, one update each.
@@ -602,6 +642,7 @@ func (m *manager) stateLocked() wire.State {
 	if m.spire != nil {
 		s.Spire = m.spire.statusLocked()
 	}
+	s.Ground = m.groundStatusLocked()
 	return s
 }
 

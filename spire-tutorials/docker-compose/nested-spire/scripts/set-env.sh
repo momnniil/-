@@ -230,8 +230,8 @@ bash "${DIR}"/create-workload-registration-entries.sh
 # SMT revocation: smt-manager on the Leader, satnode1..7 on the members
 SAT_DIR="$(cd "${PARENT_DIR}/../../.." && pwd)/sat-revocation"
 log "Building SMT revocation binaries (${SAT_DIR})"
-( cd "${SAT_DIR}" && CGO_ENABLED=0 go build -o bin/ ./cmd/smt-manager ./cmd/satnode ./cmd/root-ca-keeper )
-mkdir -p "${PARENT_DIR}"/smt "${PARENT_DIR}"/telemetry "${PARENT_DIR}"/smt-state
+( cd "${SAT_DIR}" && CGO_ENABLED=0 go build -o bin/ ./cmd/smt-manager ./cmd/satnode ./cmd/root-ca-keeper ./cmd/ground-ctl )
+mkdir -p "${PARENT_DIR}"/smt "${PARENT_DIR}"/telemetry "${PARENT_DIR}"/smt-state "${PARENT_DIR}"/ground "${PARENT_DIR}"/ground-state
 # one status directory per satellite, each mounted only into that satellite
 # (telemetry/agentN -> satnodeN, telemetry/leader -> smt-manager): a member
 # cannot write another satellite's report. 777: written by root (supervisor)
@@ -251,9 +251,20 @@ rm -f "${PARENT_DIR}"/smt-state/*
 "${SAT_DIR}"/bin/smt-manager keygen "${PARENT_DIR}"/smt
 # trust bundle the Leader uses to verify registered SVIDs
 cp "${PARENT_DIR}"/nestedA/agent1/bootstrap.crt "${PARENT_DIR}"/smt/bundle.pem
+# ground-ctl (ground-issued revocation): ground key on the ground, its public
+# key on the Leader; the Leader's public key on the ground (verifies receipts).
+# The queue of a previous deployment belongs to the old Leader key.
+chmod 700 "${PARENT_DIR}"/ground "${PARENT_DIR}"/ground-state
+rm -f "${PARENT_DIR}"/ground-state/*
+"${SAT_DIR}"/bin/ground-ctl keygen "${PARENT_DIR}"/ground
+cp "${PARENT_DIR}"/ground/ground.pub "${PARENT_DIR}"/smt/ground.pub
+cp "${PARENT_DIR}"/smt/leader.pub "${PARENT_DIR}"/ground/leader.pub
 
 log "Starting root-ca-keeper (ground station: the root CA never cuts the intermediate CA short)..."
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d root-ca-keeper
+
+log "Starting ground-ctl (ground station: revocations ordered on the ground, sent up at each pass)..."
+docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d ground-ctl
 
 log "Starting smt-manager (Leader)..."
 docker compose -f "${PARENT_DIR}"/docker-compose.yaml up -d smt-manager

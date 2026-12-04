@@ -70,6 +70,10 @@ NESTED_DIR=~/spire/spire-tutorials/docker-compose/nested-spire_30x python3 ~/spi
 | `revoke-cert <agentN>` | 只撤銷 agentN **目前這一張** workload 憑證 | **是** |
 | `unrevoke <agentN>` | 解除 agentN 的身分撤銷 | **是** |
 | `recover-leader` | Leader 停擺（root-agent 結束或自動重啟過）後恢復整顆 Leader 與成員 | **是**（重啟容器） |
+| `ground-revoke <agentN> [--wait]` | 從地面下達撤銷 agentN 的身分，Leader 下次過境時套用 | **是**（過境後） |
+| `ground-revoke-cert <agentN> [--wait]` | 從地面下達撤銷 agentN 目前這張憑證 | **是**（過境後） |
+| `ground-unrevoke <agentN> [--wait]` | 從地面下達解除身分撤銷 | **是**（過境後） |
+| `ground-status` | 地面佇列每筆指令的狀態與收據 | 否 |
 
 `<agentN>` 是 `agent1` 到 `agent7`。
 
@@ -227,6 +231,27 @@ satctl unrevoke agent3
 - 如果 SPIRE 裡沒有 entry、Leader 也沒有保存可重建的 entry 定義，指令會印出 `SPIRE entry NOT present`、說明衛星**不會**回來，並以錯誤結束；這時要手動在 nestedA-server 上 `spire-server entry create`。
 
 ---
+
+## 地面下達撤銷：`ground-*`
+
+上面三個指令是在 Leader 上直接執行、立刻生效。`ground-*` 則是**在地面站下達**：指令進地面站 ground-ctl 容器的佇列（地面金鑰簽章），
+smt-manager 在 Leader 過境、星地鏈路通的時候自己來拿，依編號順序套用，再把 Leader 簽章的收據送回地面。設計與規則見
+[`功能與使用說明.md`](../功能與使用說明.md) §2.17。
+
+```bash
+satctl ground-revoke agent3 --wait
+```
+
+```
+queued #1 revoke spiffe://example.org/nestedA/agent3/workload, expires 2026-12-05T05:19:57Z: goes up at the Leader's next pass (ground-ctl wait -seq 1)
+waiting for the Leader's receipt (next pass)...
+#1 revoke   applied   spiffe://example.org/nestedA/agent3/workload  (Leader 05:31:02, root seq 812, 11m5s after queuing)  note: satctl ground-revoke agent3
+```
+
+- 不加 `--wait` 時排完就結束，之後用 `ground-status` 看。`--wait` 最多等 30 分鐘；收據是 `applied`、`no-op` 時回傳 0，`rejected`、`expired` 或逾時回傳 1。
+- `ground-status` 每筆一行，狀態是 `waiting`（等過境）、`sent`（Leader 已取走、收據還沒下來）、`expiring`（已過期，送上去會被拒）或收據的結果（`applied`、`no-op`、`rejected`、`expired`），最後一行是 Leader 端的進度與錯誤。
+- `ground-revoke-cert` 撤銷的是排隊當下狀態檔裡的那張憑證。x30 下憑證約 10 秒就換一張，等到過境時多半已經換掉，Leader 會回 `no-op`（舊的那張本來就不在樹上了）。要讓衛星確實被拒絕，用 `ground-revoke`。
+- 地面下達的撤銷，在樹上的原因寫成 `identity revoked by ground command #N`，`status`、`check-smt.sh` 看得到。
 
 ## Leader 重新啟動
 

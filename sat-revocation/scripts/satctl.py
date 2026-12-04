@@ -19,6 +19,17 @@ Run on the VM host (the operator / ground side of the emulation).
                             namespace), then any member agent/satnode that stopped.
                             Needs the ground link (root-agent re-attests to root-server).
 
+Ground-issued revocation (ground-ctl at the ground station; the Leader pulls the
+queue at its next pass, applies it in order and sends back signed receipts):
+  ground-revoke <agentN> [--wait]       queue revoking agentN's workload identity
+  ground-revoke-cert <agentN> [--wait]  queue revoking agentN's current certificate (the one
+                                        in its status file now; if it rotates before the pass
+                                        the Leader answers no-op)
+  ground-unrevoke <agentN> [--wait]     queue lifting the identity revocation
+  ground-status                         the ground queue: waiting / sent / receipt of each command,
+                                        and the Leader's last poll
+  --wait: block until the Leader's receipt comes down (at most 30 min)
+
 Revocation runs on the Leader only: revoke/unrevoke go through smt-manager's admin
 socket inside the Leader container (docker exec). Data sources: the Leader's state
 (admin API), telemetry/<satellite>/*.json, nestedA-server (spire-server CLI + its log file).
@@ -54,6 +65,7 @@ if "KEEPER_PROTECT" not in os.environ and not os.path.exists(os.path.join(NESTED
     os.environ["KEEPER_PROTECT"] = "0s"
 LEADER = f"{PROJECT}-smt-manager-1"
 SERVER = f"{PROJECT}-nestedA-server-1"
+GROUND = f"{PROJECT}-ground-ctl-1"
 SATS = [f"agent{i}" for i in range(1, 8)]
 # the Leader satellite: root-agent owns the network namespace, the other two join it
 LEADER_SVCS = ("root-agent", "nestedA-server", "smt-manager")
@@ -345,6 +357,50 @@ def cmd_unrevoke(name):
         sys.exit(1)
 
 
+# ---- ground-ctl ------------------------------------------------------------------
+
+def ground(*args, check=True):
+    """ground-ctl admin API, inside the ground-ctl container (ground station) only."""
+    p = subprocess.run(["docker", "exec", GROUND, "/opt/sat/bin/ground-ctl", *args], capture_output=True, text=True)
+    if check and p.returncode != 0:
+        die(f"ground-ctl {args[0]}: {(p.stderr or p.stdout).strip()}")
+    return p
+
+
+def cmd_ground_queue(action, name, wait, leaf=None):
+    target = ["-leaf", leaf] if leaf else ["-spiffe-id", wid(name)]
+    out = ground(action, *target, "-note", f"satctl ground-{action}{'-cert' if leaf else ''} {name}").stdout.strip()
+    print(out)
+    m = re.match(r"queued #(\d+)", out)
+    if not wait or not m:
+        return
+    print("waiting for the Leader's receipt (next pass)...", flush=True)
+    p = ground("wait", "-seq", m.group(1), "-timeout", "30m", check=False)
+    print((p.stdout + p.stderr).strip())
+    if p.returncode != 0:
+        sys.exit(1)
+
+
+def cmd_ground_revoke_cert(name, wait):
+    t = tele(name)
+    if not t or not t.get("leaf"):
+        die(f"no current certificate known for {name} ({os.path.relpath(tele_file(name), NESTED)})")
+    print(f"{name}'s certificate now: serial {t['serial']} (leaf {short(t['leaf'], 16)})")
+    cmd_ground_queue("revoke", name, wait, leaf=t["leaf"])
+
+
+def cmd_ground_status():
+    print(ground("status").stdout.rstrip())
+    st = admin("state") or {}
+    g = st.get("ground")
+    if not g:
+        print("Leader: ground uplink not configured (smt-manager without -ground-url)")
+        return
+    contact = ago(datetime.fromtimestamp(g["last_contact_ms"] / 1000, timezone.utc).isoformat()) if g.get("last_contact_ms") else "never"
+    print(f"Leader side: handled up to #{g['last_seq']}, last contact {contact}, "
+          f"{g['unacked']} receipt(s) not yet down" + (f", last error: {g['last_error']}" if g.get("last_error") else ""))
+
+
 # ---- check ---------------------------------------------------------------------
 
 def cmd_check(a, b):
@@ -546,7 +602,8 @@ def main(argv):
         return
     cmd, args = argv[0], argv[1:]
     need = {"status": 0, "matrix": 0, "revoke": 1, "revoke-cert": 1, "unrevoke": 1, "check": 2, "spire": 1,
-            "recover-leader": 0}
+            "recover-leader": 0, "ground-revoke": 1, "ground-revoke-cert": 1, "ground-unrevoke": 1,
+            "ground-status": 0}
     if cmd not in need:
         die(f"unknown command {cmd!r}\n{__doc__}", 2)
     deployment_header()
@@ -568,6 +625,14 @@ def main(argv):
         cmd_spire(sat(args[0]))
     elif cmd == "recover-leader":
         cmd_recover_leader()
+    elif cmd == "ground-revoke":
+        cmd_ground_queue("revoke", sat(args[0]), "--wait" in args)
+    elif cmd == "ground-revoke-cert":
+        cmd_ground_revoke_cert(sat(args[0]), "--wait" in args)
+    elif cmd == "ground-unrevoke":
+        cmd_ground_queue("unrevoke", sat(args[0]), "--wait" in args)
+    elif cmd == "ground-status":
+        cmd_ground_status()
 
 
 if __name__ == "__main__":

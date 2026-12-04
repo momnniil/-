@@ -111,14 +111,15 @@ type LeafInfo struct {
 
 // State is the Leader's view, served at /v1/state and written to telemetry.
 type State struct {
-	Root          SignedRoot   `json:"root"`
-	Leaves        []LeafInfo   `json:"leaves"`
-	RevokedIDs    []string     `json:"revoked_ids"`
-	RevokedLeaves []LeafInfo   `json:"revoked_leaves"`
-	Updates       int          `json:"updates"`
-	Spire         *SpireStatus `json:"spire,omitempty"`
-	StateFile     string       `json:"state_file,omitempty"`  // where the Leader persists this state ("" = memory only)
-	StateError    string       `json:"state_error,omitempty"` // last failure writing it
+	Root          SignedRoot    `json:"root"`
+	Leaves        []LeafInfo    `json:"leaves"`
+	RevokedIDs    []string      `json:"revoked_ids"`
+	RevokedLeaves []LeafInfo    `json:"revoked_leaves"`
+	Updates       int           `json:"updates"`
+	Spire         *SpireStatus  `json:"spire,omitempty"`
+	Ground        *GroundStatus `json:"ground,omitempty"`      // ground-ctl uplink (nil: not configured)
+	StateFile     string        `json:"state_file,omitempty"`  // where the Leader persists this state ("" = memory only)
+	StateError    string        `json:"state_error,omitempty"` // last failure writing it
 }
 
 // SpireStatus is smt-manager's view of the nestedA SPIRE server it mirrors.
@@ -146,15 +147,18 @@ type Issued struct {
 }
 
 // GenerateKeys writes leader.key (private seed) and leader.pub into dir.
-func GenerateKeys(dir string) error {
+func GenerateKeys(dir string) error { return GenerateKeyPair(dir, "leader") }
+
+// GenerateKeyPair writes <name>.key (private seed, 0600) and <name>.pub into dir.
+func GenerateKeyPair(dir, name string) error {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "leader.key"), []byte(hex.EncodeToString(priv.Seed())+"\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name+".key"), []byte(hex.EncodeToString(priv.Seed())+"\n"), 0600); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "leader.pub"), []byte(hex.EncodeToString(pub)+"\n"), 0644)
+	return os.WriteFile(filepath.Join(dir, name+".pub"), []byte(hex.EncodeToString(pub)+"\n"), 0644)
 }
 
 // LoadPrivateKey reads leader.key.
