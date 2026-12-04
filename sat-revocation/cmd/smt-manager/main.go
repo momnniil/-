@@ -7,6 +7,9 @@
 //	smt-manager -listen :9090 -bundle bundle.pem -key leader.key [-telemetry dir]
 //	smt-manager admin revoke|unrevoke|state ...   (run on the Leader, see admin.go)
 //
+// The member API is served over mTLS with SPIRE SVIDs on both sides (see
+// mtls.go); -plain-http turns that off for testing.
+//
 // Member API (served on the ISL, reachable as nestedA-server:9090) — read
 // and self-registration only, nothing here can revoke:
 //
@@ -117,6 +120,11 @@ func main() {
 	spireResync := flag.Duration("spire-resync", 10*time.Second, "full SPIRE snapshot + reconcile interval")
 	spireLogMax := flag.Int64("spire-log-max", 64<<20, "truncate the followed log file beyond this size (bytes)")
 	statePath := flag.String("state", "", "file the tree and revocation state are saved to and restored from (empty: memory only)")
+	tlsID := flag.String("tls-id", "spiffe://example.org/leader/smt-manager", "SPIFFE ID of the Leader's member API SVID (minted by nestedA-server)")
+	tlsTTL := flag.Duration("tls-ttl", time.Hour, "requested TTL of the minted Leader SVID (SPIRE caps it at its CA's expiry)")
+	tlsCert := flag.String("tls-cert", "", "PEM certificate chain for the member API instead of minting one (with -tls-key)")
+	tlsKey := flag.String("tls-key", "", "PEM private key for -tls-cert")
+	plainHTTP := flag.Bool("plain-http", false, "serve the member API as plain HTTP (no encryption or authentication; testing only)")
 	flag.Parse()
 
 	key, err := wire.LoadPrivateKey(*keyPath)
@@ -156,17 +164,30 @@ func main() {
 	}
 	go m.sweepExpired()
 
+	cert := &leaderCert{}
+	switch {
+	case *plainHTTP:
+	case *tlsCert != "":
+		if err := cert.loadFiles(*tlsCert, *tlsKey); err != nil {
+			log.Fatalf("member API certificate: %v", err)
+		}
+	case m.spire != nil:
+		go cert.rotateMinted(m.spire.cli, *tlsID, *tlsTTL)
+	default:
+		log.Fatal("member API needs an SVID: give -spire-socket (minted by nestedA-server), -tls-cert/-tls-key, or -plain-http")
+	}
+
 	admin, err := listenAdmin(*adminSocket)
 	if err != nil {
 		log.Fatalf("admin socket: %v", err)
 	}
 	go func() { log.Fatal(http.Serve(admin, m.adminMux())) }()
-	log.Printf("smt-manager epoch %s: member API on %s (prefix %s), Leader admin API on unix:%s",
-		m.epoch, *listen, m.prefix, *adminSocket)
+	log.Printf("smt-manager epoch %s: member API on %s (mTLS: %t, prefix %s), Leader admin API on unix:%s",
+		m.epoch, *listen, !*plainHTTP, m.prefix, *adminSocket)
 	m.mu.Lock()
 	m.writeTelemetryLocked()
 	m.mu.Unlock()
-	log.Fatal(http.ListenAndServe(*listen, m.memberMux()))
+	log.Fatal(m.serveMembers(*listen, cert, *plainHTTP))
 }
 
 func (m *manager) handleState(w http.ResponseWriter, r *http.Request) {
@@ -280,6 +301,12 @@ func (m *manager) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
+	// over mTLS a member may register only its own identity
+	if p := peerID(r); r.TLS != nil && p != id {
+		log.Printf("register rejected from %s: connection authenticated as %s, registering %s", r.RemoteAddr, p, id)
+		http.Error(w, "SPIFFE ID differs from the mTLS client certificate", http.StatusForbidden)
+		return
+	}
 	leaf := vcer.LeafHash(cert.Raw)
 	serial := fmt.Sprintf("%032X", cert.SerialNumber)
 	if m.spire != nil {
@@ -350,28 +377,9 @@ func (m *manager) verifyRegistration(req wire.RegisterRequest) (*x509.Certificat
 		certs = append(certs, c)
 	}
 	leafCert := certs[0]
-	inter := x509.NewCertPool()
-	for _, c := range certs[1:] {
-		inter.AddCert(c)
-	}
-	chains, err := leafCert.Verify(x509.VerifyOptions{Roots: m.roots.Load(), Intermediates: inter,
-		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
+	id, kind, err := m.verifyChain(certs)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("chain does not verify: %v", err)
-	}
-	if len(leafCert.URIs) != 1 {
-		return nil, "", "", errors.New("not an X.509-SVID")
-	}
-	id, kind := leafCert.URIs[0].String(), ""
-	switch {
-	case strings.HasPrefix(id, m.prefix):
-		kind = "workload"
-	case strings.HasPrefix(id, m.agentPrefix) && len(chains[0]) >= 3:
-		// leaf -> Leader intermediate CA -> ground root: an agent of this group
-		// (root-agent's SVID is signed by the ground root directly and is excluded)
-		kind = "agent"
-	default:
-		return nil, "", "", errors.New("SPIFFE ID outside the Leader's group")
+		return nil, "", "", err
 	}
 	if d := time.Since(time.UnixMilli(req.TimeMs)); d > time.Minute || d < -time.Minute {
 		return nil, "", "", errors.New("stale registration")

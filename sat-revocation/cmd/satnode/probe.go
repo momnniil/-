@@ -6,7 +6,7 @@ package main
 //
 //	docker exec -u 1001 nested-spire-satnode3-1 /opt/sat/bin/satnode -role probe \
 //	  -name agent3 -socket unix:///sockets/agent3/workload_api.sock \
-//	  -leader-pub /opt/sat/conf/leader.pub -peer agent1
+//	  -manager https://nestedA-server:9090 -leader-pub /opt/sat/conf/leader.pub -peer agent1
 //
 // A member satellite cannot revoke anything: the probe first checks that the
 // Leader's member API refuses /v1/revoke and /v1/unrevoke, then prints
@@ -24,7 +24,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/http"
 	"strings"
 	"time"
 
@@ -46,8 +45,10 @@ func runProbe() int {
 		return 2
 	}
 	s := xc.DefaultSVID()
-	n := &node{pub: pub, http: &http.Client{Timeout: 10 * time.Second}, logp: "probe ",
+	n := &node{pub: pub, logp: "probe ",
 		bundles: xc.Bundles, cred: &credential{certs: s.Certificates, key: s.PrivateKey}, revoked: map[string]string{}}
+	n.mine.Store(n.cred)
+	n.http, _ = n.leaderClients(*manager, *managerID)
 	leaf := vcer.LeafHash(s.Certificates[0].Raw)
 	fmt.Printf("INFO|probe %s serial %032X leaf %s.. -> peer %s\n", s.ID, s.Certificates[0].SerialNumber, leaf[:16], *probePeer)
 

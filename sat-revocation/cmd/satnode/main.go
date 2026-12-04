@@ -42,6 +42,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,7 +60,8 @@ var (
 	name       = flag.String("name", "agent1", "satellite name")
 	socket     = flag.String("socket", "unix:///opt/spire/sockets/workload_api.sock", "Workload API address")
 	agentData  = flag.String("agent-data", "", "spire-agent data directory (agent-data.json, keys.json)")
-	manager    = flag.String("manager", "http://nestedA-server:9090", "Leader smt-manager URL")
+	manager    = flag.String("manager", "https://nestedA-server:9090", "Leader smt-manager URL (https: mTLS with this role's SVID; http: plain)")
+	managerID  = flag.String("manager-id", "spiffe://example.org/leader/smt-manager", "SPIFFE ID the Leader's member API must present (https)")
 	pubPath    = flag.String("leader-pub", "leader.pub", "Leader public key")
 	telemetry  = flag.String("telemetry", "", "directory for status JSON files (optional)")
 	peers      = flag.String("peers", "", "comma-separated satellite names to run mTLS with (workload role)")
@@ -157,12 +159,14 @@ type status struct {
 }
 
 type node struct {
-	role string
-	pub  ed25519.PublicKey
-	http *http.Client
-	logp string
+	role       string
+	pub        ed25519.PublicKey
+	http       *http.Client // Leader member API, short requests
+	streamHTTP *http.Client // Leader member API, update stream (same transport)
+	logp       string
 
 	newCred chan *credential
+	mine    atomic.Pointer[credential] // newest SVID of this role: the mTLS client certificate to the Leader
 
 	mu      sync.Mutex
 	cred    *credential // credential whose leaf is registered (and presented in mTLS)
@@ -188,9 +192,10 @@ func run(r string) *node {
 	if err != nil {
 		log.Fatal(err)
 	}
-	n := &node{role: r, pub: pub, http: &http.Client{Timeout: 10 * time.Second},
+	n := &node{role: r, pub: pub,
 		logp: fmt.Sprintf("%s/%s ", *name, r), newCred: make(chan *credential, 1), revoked: map[string]string{},
 		resyncKick: make(chan struct{}, 1)}
+	n.http, n.streamHTTP = n.leaderClients(*manager, *managerID)
 	n.st.Name, n.st.Role = *name, r
 	go n.resyncWorker()
 	if r == "agent" {
@@ -220,6 +225,7 @@ func (n *node) logf(format string, a ...any) { log.Printf(n.logp+format, a...) }
 // never blocks: it is called with n.mu held (epoch change in handle), and the
 // registrar may itself be waiting for n.mu inside register.
 func (n *node) offer(c *credential) {
+	n.mine.Store(c)
 	for {
 		select {
 		case n.newCred <- c:
@@ -264,10 +270,18 @@ func (n *node) watchWorkloadAPI(addr string) {
 func (n *node) watchAgentData(dir string) {
 	last := ""
 	for ; ; time.Sleep(5 * time.Second) {
-		c, err := loadAgentCredential(dir)
+		c, cas, err := loadAgentCredential(dir)
 		if err != nil {
 			n.setError("agent data: %v", err)
 			continue
+		}
+		// the agent's trust bundle verifies the Leader's SVID (mTLS)
+		if set, err := bundleSet(c.certs[0], cas); err == nil {
+			n.mu.Lock()
+			n.bundles = set
+			n.mu.Unlock()
+		} else {
+			n.setError("agent data: %v", err)
 		}
 		leaf := vcer.LeafHash(c.certs[0].Raw)
 		if leaf != last {
@@ -278,23 +292,25 @@ func (n *node) watchAgentData(dir string) {
 	}
 }
 
-// loadAgentCredential reads agent-data.json (Agent-SVID chain) and
-// keys.json (disk KeyManager), picking the key that matches the SVID.
-func loadAgentCredential(dir string) (*credential, error) {
+// loadAgentCredential reads agent-data.json (Agent-SVID chain and trust
+// bundle) and keys.json (disk KeyManager), picking the key that matches the
+// SVID.
+func loadAgentCredential(dir string) (*credential, []*x509.Certificate, error) {
 	var data struct {
-		SVID [][]byte `json:"svid"`
+		SVID   [][]byte `json:"svid"`
+		Bundle [][]byte `json:"bundle"`
 	}
 	var keys struct {
 		Keys map[string][]byte `json:"keys"`
 	}
 	if err := readJSON(filepath.Join(dir, "agent-data.json"), &data); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := readJSON(filepath.Join(dir, "keys.json"), &keys); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data.SVID) == 0 {
-		return nil, errors.New("no Agent-SVID yet")
+		return nil, nil, errors.New("no Agent-SVID yet")
 	}
 	c := &credential{}
 	for _, der := range data.SVID {
@@ -303,7 +319,7 @@ func loadAgentCredential(dir string) (*credential, error) {
 		}
 		cert, err := x509.ParseCertificate(der)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		c.certs = append(c.certs, cert)
 	}
@@ -319,10 +335,25 @@ func loadAgentCredential(dir string) (*credential, error) {
 		}
 		if got, _ := x509.MarshalPKIXPublicKey(s.Public()); bytes.Equal(got, want) {
 			c.key = s
-			return c, nil
+			return c, parsePEMOrDER(data.Bundle), nil
 		}
 	}
-	return nil, errors.New("no key matches the Agent-SVID")
+	return nil, nil, errors.New("no key matches the Agent-SVID")
+}
+
+// parsePEMOrDER parses certificates stored one per entry, PEM or DER
+// (spire-agent stores PEM); unparsable entries are skipped.
+func parsePEMOrDER(entries [][]byte) []*x509.Certificate {
+	var out []*x509.Certificate
+	for _, der := range entries {
+		if b, _ := pem.Decode(der); b != nil {
+			der = b.Bytes
+		}
+		if c, err := x509.ParseCertificate(der); err == nil {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func readJSON(path string, v any) error {
@@ -472,7 +503,7 @@ func (n *node) stream(since uint64, epoch string) error {
 	defer cancel()
 	u := fmt.Sprintf("%s/v1/updates?since=%d&epoch=%s", *manager, since, url.QueryEscape(epoch))
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	resp, err := (&http.Client{}).Do(req) // no overall timeout: long-lived stream
+	resp, err := n.streamHTTP.Do(req) // no overall timeout: long-lived stream
 	if err != nil {
 		return err
 	}

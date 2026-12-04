@@ -44,7 +44,7 @@ the Leader is out of view). T10/T11 reconnect the link and expect it to work,
 so the run stops (exit 2) when the ground bridge carries netem: start the
 dashboard with LINK_SIM=off, or switch the simulation off on the page.
 """
-import json, os, re, subprocess, sys, time, urllib.request
+import json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 NESTED = os.environ.get("NESTED_DIR", os.path.expanduser("~/spire/spire-tutorials/docker-compose/nested-spire"))
@@ -67,7 +67,7 @@ def sh(*args, check=True):
 
 def leader_url():
     # looked up on every call: root-agent's address changes when it restarts (T11)
-    return "http://%s:9090" % sh("docker", "inspect", "-f",
+    return "https://%s:9090" % sh("docker", "inspect", "-f",
                                  '{{(index .NetworkSettings.Networks "%s_space_net").IPAddress}}' % PROJECT,
                                  cname("root-agent")).strip()
 
@@ -75,12 +75,11 @@ def leader_url():
 LEADER = leader_url()
 
 
-def api(path, body=None):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(leader_url() + path, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        raw = r.read()
-        return json.loads(raw) if raw else None
+def api(path):
+    # the member API (:9090) is mTLS with SPIRE SVIDs and the host has none:
+    # read the Leader's state over its admin socket (same JSON as /v1/state)
+    assert path == "/v1/state", path
+    return admin("state")
 
 
 LEADER_CTR = cname("smt-manager")
@@ -525,7 +524,7 @@ def main():
     # the member checks it cannot revoke, then waits for the Leader to do it
     p = subprocess.Popen(["docker", "exec", "-u", "1001", cname("satnode3"), "/opt/sat/bin/satnode", "-role", "probe",
                           "-name", "agent3", "-socket", "unix:///sockets/agent3/workload_api.sock", "-manager",
-                          "http://nestedA-server:9090", "-leader-pub", "/opt/sat/conf/leader.pub", "-peer", "agent1",
+                          "https://nestedA-server:9090", "-leader-pub", "/opt/sat/conf/leader.pub", "-peer", "agent1",
                           "-peers", ",".join(SATS)], stdout=subprocess.PIPE, text=True)
     t_rev, rev_seq, rev_serial, replays = None, None, None, []
     for line in p.stdout:
